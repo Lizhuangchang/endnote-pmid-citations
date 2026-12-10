@@ -158,8 +158,16 @@ def esummary(pmids):
                 if "," in name:
                     last, first = name.split(",", 1)
                 else:
+                    # NCBI esummary author name is "Surname Initials" (family first),
+                    # e.g. "Sung H", "Ferlay J", "De Souza L". Take the FIRST token
+                    # as surname unless the trailing token is clearly a multi-letter
+                    # family name and the leading part looks like given initials.
                     parts = name.split()
-                    last, first = (parts[-1] if parts else ""), " ".join(parts[:-1])
+                    if len(parts) >= 2 and re.fullmatch(r"[A-Z]{1,3}\.?", parts[0]):
+                        # Already "Initials Surname" -> keep old behaviour.
+                        last, first = parts[-1], " ".join(parts[:-1])
+                    else:
+                        last, first = (parts[0] if parts else ""), " ".join(parts[1:])
                 authors.append([last.strip(), first.strip()])
             out[p] = {
                 "pmid": p,

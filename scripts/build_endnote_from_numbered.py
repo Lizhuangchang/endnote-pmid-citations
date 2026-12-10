@@ -41,7 +41,8 @@ import sys
 import time
 import zipfile
 
-from cite_format import format_numbers
+from cite_format import (format_display, normalize_mode,
+                         MODE_MERGED, MODE_SEPARATE)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XMLSPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -177,8 +178,8 @@ def cite_xml(pmids_as_nums, parsed, display, tag):
     return "<EndNote>%s</EndNote>" % "".join(cites)
 
 
-def make_field(nums, parsed, tag, cite_style, superscript):
-    display = "[" + format_numbers(nums) + "]"
+def make_field(nums, parsed, tag, cite_style, superscript, mode=MODE_MERGED):
+    display = format_display(nums, mode)
     enxml = cite_xml(nums, parsed, display, tag)
     b64 = base64.b64encode(enxml.encode("utf-8")).decode("ascii")
     rpr_bits = []
@@ -230,6 +231,10 @@ def main():
     ap.add_argument("--style-label", default="EndNote Superscript Link")
     ap.add_argument("--reflist-field", action="store_true", default=True)
     ap.add_argument("--static-bibliography", action="store_true")
+    ap.add_argument("--cite-format", type=normalize_mode, default=MODE_MERGED,
+                    help="merged (default) = [5,6]/[5-8]/[3,5-8,12]; "
+                         "separate = [29][30][31][32][33]; "
+                         "numbers sorted by assigned (first-appearance) number")
     args = ap.parse_args()
 
     stem = args.stem or os.path.splitext(os.path.basename(args.docx))[0]
@@ -284,7 +289,11 @@ def main():
            "timestamp": str(int(time.time()))}
 
     # ---- 2. body [n] -> CITE fields, preserving rPr by char position ----
-    BR_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+    # Merge adjacent brackets [n][m][k]... into one CITE field so the shared
+    # format_numbers() rule (2 -> comma, 3+ -> hyphen range, mixed) applies.
+    BR_ONE = r"\[\s*\d+(?:\s*,\s*\d+)*\s*\]"
+    BR_RE = (re.compile(BR_ONE) if getattr(args, "cite_format", MODE_MERGED) == MODE_SEPARATE
+             else re.compile(BR_ONE + r"(?:\s*" + BR_ONE + r")*"))
     run_re = re.compile(r"(<w:r(?:\s[^>]*)?>)(.*?)(</w:r>)", re.S)
     t_re = re.compile(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", re.S)
     ppr_re = re.compile(r"<w:pPr>.*?</w:pPr>", re.S)
@@ -313,10 +322,16 @@ def main():
         for m in BR_RE.finditer(txt):
             if m.start() > last:
                 pieces.append(text_run(rpr_at(last), txt[last:m.start()]))
-            nums = [int(x) for x in re.findall(r"\d+", m.group(1))]
-            nums = [n for n in nums if n in parsed]
+            nums = [int(x) for x in re.findall(r"\d+", m.group(0))]
+            nums = sorted(set(n for n in nums if n in parsed))
             if nums:
-                pieces.append(make_field(nums, parsed, tag, args.cite_style, args.superscript))
+                if args.cite_format == MODE_SEPARATE and len(nums) > 1:
+                    pieces.append("".join(
+                        make_field([n], parsed, tag, args.cite_style,
+                                   args.superscript, args.cite_format) for n in nums))
+                else:
+                    pieces.append(make_field(nums, parsed, tag, args.cite_style,
+                                             args.superscript, args.cite_format))
                 stats["fields"] += 1
             else:
                 pieces.append(text_run(rpr_at(m.start()), m.group(0)))

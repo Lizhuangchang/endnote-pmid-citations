@@ -29,7 +29,8 @@ import sys
 import time
 import zipfile
 
-from cite_format import format_numbers
+from cite_format import (format_display, normalize_mode,
+                         MODE_MERGED, MODE_SEPARATE)
 
 FIX_DEFAULT = {}
 
@@ -93,6 +94,10 @@ def main():
                     help="styleId of the character style saved in the doc for superscript hyperlink citations")
     ap.add_argument("--style-label", default="EndNote Superscript Link",
                     help="Display name of that character style in Word's style gallery")
+    ap.add_argument("--cite-format", type=normalize_mode, default=MODE_MERGED,
+                    help="Citation display: merged (default) = [5,6]/[5-8]/[3,5-8,12]; "
+                         "separate = [29][30][31][32][33]. Numbers are always sorted by "
+                         "first appearance (assigned number) in both modes.")
     args = ap.parse_args()
 
     D = json.load(open(args.meta, encoding="utf-8"))
@@ -174,9 +179,10 @@ def main():
 
     def make_field(pmids):
         ns = [pmid2n[p] for p in pmids]
-        # Order by first-appearance number; 2 consecutive -> comma,
-        # 3+ consecutive -> hyphenated range (shared rule).
-        display = "[" + format_numbers(ns) + "]"
+        # Order by first-appearance number, then render with the selected mode:
+        # merged  -> [5,6] / [5-8] / [3,5-8,12]
+        # separate -> [29][30][31][32][33] (one bracket per number)
+        display = format_display(ns, args.cite_format)
         enxml = en_cite_xml(pmids, display)
         b64 = base64.b64encode(enxml.encode("utf-8")).decode("ascii")
         # Saved character style on the display run: gives superscript + hyperlink
@@ -200,12 +206,23 @@ def main():
     BARE = re.compile(r"PMID\s*[:：]\s*(\d+)", re.I)
     ANN_SKIP = re.compile(r"PMID|[\d\s;,，；:：\[\]【】\{\}（）()]", re.I)
 
+    def make_fields(pmids):
+        """merged -> one multi-Cite field; separate -> one field per number.
+
+        Both modes emit numbers sorted by their assigned (first-appearance)
+        number, so typing order inside a marker never changes the display order.
+        """
+        if args.cite_format == MODE_SEPARATE and len(pmids) > 1:
+            ordered = sorted(pmids, key=lambda p: pmid2n[p])
+            return "".join(make_field([p]) for p in ordered)
+        return make_field(pmids)
+
     def replacement(block, bare=False):
         nums = re.findall(r"\d+", block)
         pmids = norm_pmids(nums)
         if not pmids:
             return block
-        core = make_field(pmids)
+        core = make_fields(pmids)
         if bare:
             return core
         # Keep any short Chinese annotation inside the bracket block (e.g. the

@@ -37,7 +37,9 @@ from cite_format import tokens_from_display
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XMLSPACE = "{http://www.w3.org/XML/1998/namespace}space"
 q = lambda t: "{%s}%s" % (W, t)
-CITE = re.compile(r"^\[([\d,\-\s]+)\]$")
+# Merged mode: [5,6] / [5-8] / [3,5-8,12]
+# Separate mode: [29][30][31]  -> brackets appear inside the captured group.
+CITE = re.compile(r"^\[([\d,\-\s\]\[]+)\]$")
 BIB_STYLE = "EndNoteBibliography"
 
 
@@ -88,9 +90,9 @@ def make_link(n, rpr):
 def parse_inner(inner):
     """Return token list [(kind, text, num)]; kind in num/sep.
 
-    Numbers are sorted by first appearance and formatted with the shared rule:
-    2 consecutive -> comma, 3+ consecutive -> hyphenated range.
-    Supports [39], [4, 5], [1-3], [21, 25-27] and mixed groups.
+    Numbers are sorted by first appearance. Both display modes are accepted:
+      merged   -> [39], [4,5], [1-3], [21,25-27], [3,5-8,12]
+      separate -> [29][30][31] (each bracket carries one number)
     """
     return tokens_from_display("[" + inner + "]")
 

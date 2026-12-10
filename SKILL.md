@@ -34,17 +34,63 @@ Do not present intermediate files (`.xml`, `.ris`, `meta*.json`, `-EndNote域.do
 
 The assistant MUST report the final counts (total / succeeded / unresolved) in its reply, not just produce the files.
 
-## Citation Numbering Format (shared rule)
+## Citation Numbering Format (shared rule, SELECTABLE)
 
-`scripts/cite_format.py` is the single source of truth and is used by both the builder and the jump-link script:
+`scripts/cite_format.py` is the single source of truth and is used by all three builders and the jump-link script. Two independent decisions:
 
-- Numbers inside `[]` are **sorted by first appearance** in the document (ascending assigned number), regardless of the order they were typed in the marker.
-- **Exactly 2 consecutive** numbers → comma: `[5,6]`
-- **3 or more consecutive** numbers → hyphen between endpoints: `[5-8]`
-- Mixed groups combine both: `[3,5-8,12]`
-- Non-consecutive numbers always use commas.
+### 1. Ordering — always by first appearance (not selectable)
 
-Because the rule is applied in `DisplayText` (the field's cached result) as well as in the visible runs, EndNote keeps the same format after "Update Citations and Bibliography". If EndNote ever compresses a 2-number group into `[1-2]`, re-running Step 4 `--rebuild` restores the correct `[1,2]` form.
+Numbers inside `[]` are **sorted by the assigned number**. How a number is assigned depends on the builder:
+- PMID builder (Step 2): by **first appearance** of each PMID in the document.
+- Vancouver / numbered builders (Step 2d / 2b): the **existing reference-list order** is the numbering authority (author's original `[n]` must be preserved), so numbers follow that order, not a re-numbering by first citation.
+
+In every mode, typing order inside a marker never changes the displayed numeric order — numbers are always sorted ascending.
+
+### 2. Display mode — selectable via `--cite-format {merged,separate}`
+
+| Mode | CLI value | Example for refs 29–33 | Example for 3,5,6,7,8,12 |
+|---|---|---|---|
+| **Merged** (default) | `merged` (aliases `compact`, `grouped`, `compressed`) | `[29-33]` | `[3,5-8,12]` |
+| **Separate** | `separate` (aliases `plain`, `unmerged`, `individual`) | `[29][30][31][32][33]` | `[3][5][6][7][8][12]` |
+
+**Merged rule** (`format_numbers`):
+- Exactly 2 consecutive → comma: `[5,6]`
+- 3 or more consecutive → hyphen between endpoints: `[5-8]`
+- Mixed groups combine both: `[3,5-8,12]`; non-consecutive always use commas.
+- Comma separators carry **no trailing space** (`[5,6]`, not `[5, 6]`), byte-identical between field `DisplayText` and hyperlink runs from Step 4.
+
+**Separate rule** (`format_display(..., 'separate')`): each number gets its own bracket AND its own CITE field — `[29][30][31][32][33]`. Adjacent brackets are not merged at the regex level, so any whitespace between them is preserved verbatim. This mode reproduces the original "one bracket per citation" style.
+
+**Pass the flag to the builder you are using** — every builder accepts it:
+
+```bash
+python scripts/build_endnote_docx.py         --docx in.docx --meta meta.json --outdir out --cite-format separate
+python scripts/build_endnote_from_numbered.py --docx in.docx --outdir out --cite-format separate
+python scripts/build_endnote_from_vancouver.py --docx in.docx --meta meta.json --out out/x.docx --cite-format separate
+```
+
+Omitting `--cite-format` keeps the historical default `merged`. Switching modes requires rebuilding the DOCX from the **pre-field source**; do not try to patch existing CITE fields in place.
+
+**Jump links** (Step 4) are mode-agnostic: `tokens_from_display` parses both `[5-8]` and `[29][30][31]`, so `add_jump_links.py` needs no flag. In merged mode only range endpoints are hyperlinked (Word/EndNote convention); in separate mode every number is hyperlinked.
+
+Because the rule is applied in `DisplayText` (the field's cached result) as well as in the visible runs, EndNote keeps the same format after "Update Citations and Bibliography". If EndNote compresses `[1,2]` into `[1-2]` after an update, re-run Step 4 `--rebuild` to restore the correct form.
+
+## Step 0 — Classify the input DOCX (MANDATORY first action)
+
+Before choosing any builder, run the read-only detector on the source document:
+
+```bash
+python scripts/detect_input_format.py --docx INPUT.docx
+# machine-readable: add --json
+```
+
+It prints the pattern (**A** = inline PMID markers, **B** = `[n]` + GB/T 7714, **C** = `[n]` + Vancouver with `[PMID: n]`, **UNKNOWN** = not buildable), the evidence counts, a pass/fail self-check (clean source, max body number = reference count, reference numbering continuous, no `[n-m]` range abbreviation in body, every Vancouver entry has a PMID), and the exact command chain to run. Its detection mirrors the three builders' real logic (longest contiguous reference block in the tail third).
+
+Rules:
+- **Never guess the pattern.** Run Step 0 even when the user says "it's the English manuscript" — the detector catches already-built DOCX, missing PMIDs, and number/reference mismatches before they become silent citation loss.
+- If the verdict is `UNKNOWN` or any self-check is `FAIL`, stop and tell the user which condition to fix. Do not proceed to a builder.
+- Full format spec with copy-paste examples and invalid-input catalog: `references/input_docx_formats.md`.
+- After Step 0, use the decision tree below to pick the matching builder. `A → Step 1→2`, `B → Step 2b`, `C → Step 1 (--pmid-file) → Step 2d`.
 
 ## Workflow Decision Tree
 
@@ -52,6 +98,7 @@ Because the rule is applied in `DisplayText` (the field's cached result) as well
 - **Only have identifiers (PMID/URL/PMC/DOI) or a keyword query** → Step 1 with `--pmids` / `--pmid-file` / `--search`, then Step 2.
 - **Only need to add/fix jump links on an existing EndNote-field DOCX** → Step 4 only.
 - **Document already has `[n]` citations + a GB/T 7714 reference list, NO PMID/DOI** (e.g. a thesis proposal) → Step 2b (`build_endnote_from_numbered.py`), then Step 4. Do NOT use Step 1/2 (they need PMID markers).
+- **Document has `[n]` in body + a Vancouver reference list whose entries end with `[PMID: xxxx]`/DOI** (typical SCI manuscript) → Step 2d (`build_endnote_from_vancouver.py`), then Step 4. The existing reference order is the numbering authority (nth entry = ref n); do NOT use Step 1/2 (they re-number by first appearance and would break the author's existing `[n]`). Do NOT use Step 2b (it needs GB/T `[J]` tags and would fail to parse Vancouver).
 - **Document was re-saved / EndNote-updated (links gone, ranges like `[1-3]`)** → Step 4 with `--rebuild`.
 - **Need only a library file** → Step 1 then Step 2 (libraries are emitted by Step 2).
 - **Need a traveling library `.enl`** → Step 3 (read the limitation first).
@@ -103,7 +150,8 @@ python scripts/fetch_pubmed_metadata.py --docx INPUT.docx --fix-map fix.json --o
 ```bash
 python scripts/build_endnote_docx.py --docx INPUT.docx --meta meta.json --outdir OUT \
     --title "References" --superscript --reflist-field \
-    --cite-style EndNoteCiteLink --style-label "EndNote Superscript Link"
+    --cite-style EndNoteCiteLink --style-label "EndNote Superscript Link" \
+    --cite-format merged        # or: separate -> [29][30][31]
 ```
 
 Key options:
@@ -116,6 +164,7 @@ Key options:
 | `--cite-style ID` | styleId of the saved character style applied to citations (default `EndNoteCiteLink`) |
 | `--style-label NAME` | Its display name in Word's Styles pane (default "EndNote Superscript Link") |
 | `--title` | Heading above the bibliography (use "References" for English manuscripts) |
+| `--cite-format MODE` | `merged` (default) → `[5,6]`/`[5-8]`/`[3,5-8,12]`; `separate` → `[29][30][31][32][33]` |
 
 Outputs in `OUT`:
 - `<stem>-EndNote域.docx` — body markers replaced by real CITE fields, bibliography as an updatable EN.REFLIST field with `_ENREF_n` bookmarks, three styles saved in `word/styles.xml`.
@@ -135,7 +184,8 @@ For documents that already number references manually (thesis proposals, Chinese
 ```bash
 python scripts/build_endnote_from_numbered.py --docx INPUT.docx --outdir OUT \
     --title "参考文献" --superscript \
-    --cite-style EndNoteCiteLink --style-label "EndNote Superscript Link"
+    --cite-style EndNoteCiteLink --style-label "EndNote Superscript Link" \
+    --cite-format merged        # or: separate -> [29][30][31]
 ```
 
 - Reference paragraphs are detected as the contiguous block of GB/T 7714 entries (pattern `AUTHORS. TITLE [J]. JOURNAL, YEAR, VOL(ISSUE): PAGES`). The Nth paragraph becomes reference n; body `[n]` reuses that number — **no re-sort, no PMID lookup**.
@@ -143,6 +193,25 @@ python scripts/build_endnote_from_numbered.py --docx INPUT.docx --outdir OUT \
 - Works when the reference list is an auto-numbered Word list (`w:numPr` with `[%1]`): bookmarks are assigned by paragraph order, so displayed `[n]` and `_ENREF_n` agree.
 - Emits `<stem>-EndNote域.docx` + `.xml/.ris/.enw`. Then run Step 4 (add_jump_links) to make `[n]` Ctrl+clickable.
 - Limitation: compound surnames with spaces (e.g. "DE VEER S J") may be split into `DE` + `VEER S J`; the RIS/XML author field is slightly off but numbering and jumps are unaffected. No PMID/DOI in records (source has none).
+
+## Step 2d — Build from `[n]` + Vancouver list carrying `[PMID: xxxx]`
+
+For SCI manuscripts where the body already uses `[n]` and the reference list is Vancouver style with each entry ending in `[PMID: xxxx]` and a DOI. Metadata is fetched from PubMed (via Step 1 `--pmid-file`), but the **reference-list order is the numbering authority** — the nth entry is ref n and body `[n]` binds to that entry's record. Step 2 must NOT be used here (it re-numbers by first appearance and would break the author's existing `[n]`); Step 2b must NOT be used (no `[J]` tags to parse).
+
+```bash
+# Step 1: extract the list's PMIDs into ids.txt (one per line, in reference order), then:
+python scripts/fetch_pubmed_metadata.py --pmid-file ids.txt --out meta.json
+# Step 2d:
+python scripts/build_endnote_from_vancouver.py --docx INPUT.docx --meta meta.json \
+    --out OUT/<stem>-EndNote域.docx \
+    --cite-format merged        # or: separate -> [29][30][31]
+# Then Step 4 (add_jump_links) and Step 5/6 as usual.
+```
+
+- Body `[n]` → genuine CITE fields bound to reference n's PubMed record; displayed numbers are the author's original `[n]` (no re-sort, no re-number).
+- The visible Vancouver reference text is preserved verbatim; each entry gets `_ENREF_n` and the block is wrapped in one `ADDIN EN.REFLIST` field.
+- Emits `<stem>-EndNote域.docx` + `.xml/.ris/.enw`. Output filename must be given via `--out` (the script does not take `--outdir`).
+- Verify the mapping explicitly: body max `[n]` must equal the reference count, and no number is missing.
 
 ## Step 2c — Audit unresolved references → manual-import checklist
 
@@ -230,11 +299,15 @@ Then hand over **exactly four files** (see **Deliverables** above): the linked D
 
 ## Troubleshooting
 
+- **Unsure which builder to use / citations silently missing** → run Step 0 `detect_input_format.py`. It reports the pattern and every failing pre-build condition. Do not pick a builder by intuition.
+- **Step 0 says `UNKNOWN`** → the document has no recognizable marker scheme. Check `references/input_docx_formats.md` §0/§4: body needs either `PMID: n` markers or `[n]` citations, and a `[n]` document needs a contiguous reference list (Vancouver with `[PMID: n]`, or GB/T with `[J]` + year).
+- **Step 0 reports `existing_endnote_fields: true`** → the source is already built; revert to the pre-field original before rebuilding (also required when switching `--cite-format`).
 - **User sees `{ ADDIN EN.CITE … }`** → Word "show field codes" is on; `Alt+F9` toggles. Not a document defect.
 - **Clicking does nothing** → must Ctrl+click; or links were wiped by an EndNote update **or by switching the EndNote style** → re-run Step 4 `--rebuild`. Best practice: choose the final output style in Word *before* running Step 4, then do not switch it again.
 - **Style switched to Author-Date (APA, Chicago Author-Date, etc.)** → in-text citations become `(Author, Year)` with no `[n]` numbers; the `[n]` jump-link mechanism does not apply. Re-select a numeric style, rebuild, and re-run Step 4.
 - **Bibliography format/count is wrong** → click "Update Citations and Bibliography" in Word (the EN.REFLIST field regenerates); then re-run Step 4 `--rebuild` to restore links.
-- **Numbering order looks wrong** → confirm Step 2 derived order from body first appearance, not cached order.
+- **Numbering order looks wrong** → for the PMID builder (Step 2), confirm order came from body first appearance, not cached order. For Vancouver / numbered builders, the reference-list order is authoritative by design; do not expect re-numbering by first citation.
+- **User wants `[29][30][31]` instead of `[29-33]` (or vice versa)** → this is the selectable display mode, not a bug. Rebuild from the pre-field source with `--cite-format separate` (or `merged`). Changing mode cannot be done by editing existing fields; jump links are regenerated automatically by Step 4.
 - **Bookmarks show as 0 in Word** → hidden `_` bookmarks aren't in `Bookmarks.Count`; use `Bookmarks.Exists("_ENREF_n")`.
 - **Style lookup fails in COM** → use the display name ("EndNote Superscript Link"), not the styleId.
 - **After an EndNote update, XML says style `EndNoteCiteLink` is missing** → EndNote renamed it to `EndNoteSuperscriptLink` (same display name, still superscript and selectable). `add_jump_links.py` detects this automatically on `--rebuild`; no action needed.
@@ -243,12 +316,15 @@ Then hand over **exactly four files** (see **Deliverables** above): the linked D
 
 ## Resources
 
-- `scripts/cite_format.py` — shared numbering rule (sort + 2-comma / 3+-range)
+- `scripts/detect_input_format.py` — **Step 0**: read-only input-pattern detector (A/B/C/UNKNOWN) + evidence + pre-build self-check + suggested command chain; `--json` for automation
+- `scripts/cite_format.py` — shared numbering/display rule (sort + selectable `merged` 2-comma/3+-range or `separate` one-bracket-per-number; mode-agnostic hyperlink tokenizer)
 - `scripts/fetch_pubmed_metadata.py` — PMID/URL/PMC/DOI/keyword → meta.json
 - `scripts/build_endnote_docx.py` — PMID markers → superscript CITE fields + EN.REFLIST field + saved styles + libraries
 - `scripts/build_endnote_from_numbered.py` — existing `[n]` + GB/T 7714 list (no PMID) → CITE fields + bookmarks + libraries
+- `scripts/build_endnote_from_vancouver.py` — existing `[n]` + Vancouver list with `[PMID: xxxx]` → CITE fields bound to PubMed records, reference order = numbering authority, preserves original `[n]`
 - `scripts/export_traveling_library.py` — attempt ENEXPORTTRAVELINGLIBRARY macro
 - `scripts/add_jump_links.py` — add/rebuild Ctrl+click jump links (carries saved style)
 - `scripts/verify_docx.py` — field/bookmark/link/style validation
 - `scripts/check_unresolved.py` — delivery audit → success/unresolved counts + `<stem>-未构建EndNote文献清单.md` (+ legacy 待人工核查.md) + JSON
 - `references/endnote_field_spec.md` — verified XML format spec and pitfalls
+- `references/input_docx_formats.md` — **input Word source formats**: the three accepted manuscript patterns (PMID markers / `[n]` + GB·T 7714 / `[n]` + Vancouver with PMID), hard requirements, invalid inputs, pre-build checklist
